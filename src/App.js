@@ -1,9 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import accounts from './accounts';
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { auth, firebaseConfigured } from './firebase';
+import {
+  deleteTopic as deleteSharedTopic,
+  initializeSharedData,
+  resetTopicProgress,
+  saveTopic as saveSharedTopic,
+  subscribeToSharedData,
+  toggleTopicProgress,
+} from './firebaseData';
 
 const STORAGE_KEYS = {
   topics: 'study-duo.topics.v3',
-  session: 'study-duo.session',
   progress: (accountId) => `study-duo.progress.${accountId}`,
 };
 
@@ -84,16 +93,6 @@ function readStoredValue(key, fallback) {
   }
 }
 
-function saveStoredValue(key, value) {
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch (error) {
-    console.error(`Unable to save Study Duo data for "${key}".`, error);
-    return false;
-  }
-}
-
 function loadTopics() {
   const savedTopics = readStoredValue(STORAGE_KEYS.topics, DEFAULT_TOPICS);
   if (!Array.isArray(savedTopics)) return DEFAULT_TOPICS;
@@ -129,6 +128,16 @@ function makeTopicId() {
 
 function percentComplete(completed, total) {
   return total === 0 ? 0 : Math.round((completed / total) * 100);
+}
+
+function getSharedDataErrorMessage(error) {
+  if (error && error.code === 'permission-denied') {
+    return 'Firestore denied access. Publish firestore.rules and confirm its allowed account emails match Firebase Authentication.';
+  }
+  if (error && error.code) {
+    return `Unable to load shared study data (${error.code}). Check Firestore setup and your connection.`;
+  }
+  return 'Unable to load shared study data. Check Firestore setup and your connection.';
 }
 
 function BookMark() {
@@ -426,7 +435,7 @@ function TopicList({ topics, myCompleted, friendCompleted, currentTopicId, onEdi
         <span><i className="legend-dot legend-blue" /> Friend's progress</span>
       </div>
       <p className="local-note">
-        <span aria-hidden="true">◉</span> Saved on this device only
+        <span aria-hidden="true">◉</span> Saved to the cloud · live sync across devices
       </p>
     </section>
   );
@@ -528,7 +537,7 @@ function Login({ onLogin, error }) {
             autoComplete="username"
             id="username"
             onChange={(event) => setUsername(event.target.value)}
-            placeholder="Enter your username"
+            placeholder="Enter SH or HS"
             required
             value={username}
           />
@@ -548,7 +557,7 @@ function Login({ onLogin, error }) {
           </button>
         </form>
         <p className="login-security-note">
-          This is a local demo login, not secure authentication.
+          Sign in with SH or HS, not the Firebase email address.
         </p>
       </section>
       <p className="login-footer">A little progress, together, goes a long way.</p>
@@ -561,14 +570,73 @@ function App() {
   const [progressByAccount, setProgressByAccount] = useState(() =>
     getInitialProgress(topics)
   );
-  const [loggedInId, setLoggedInId] = useState(() => {
-    const sessionId = readStoredValue(STORAGE_KEYS.session, null);
-    return accounts.some((account) => account.id === sessionId) ? sessionId : null;
-  });
-  const [loginError, setLoginError] = useState('');
+  const [loggedInId, setLoggedInId] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [loginError, setLoginError] = useState(
+    firebaseConfigured ? '' : 'Firebase is not configured. Follow FIREBASE_SETUP.md to connect this app.'
+  );
   const [storageError, setStorageError] = useState('');
   const [dialogTopic, setDialogTopic] = useState(null);
   const [isAddingTopic, setIsAddingTopic] = useState(false);
+
+  useEffect(() => {
+    if (!firebaseConfigured) {
+      setAuthReady(true);
+      return undefined;
+    }
+
+    return onAuthStateChanged(
+      auth,
+      (user) => {
+        const account = accounts.find(
+          (candidate) =>
+            candidate.authEmail === user?.email?.toLowerCase()
+        );
+        setLoggedInId(account ? account.id : null);
+        setAuthReady(true);
+      },
+      (error) => {
+        console.error('Unable to check the Firebase sign-in state.', error);
+        setLoginError('Unable to connect to Firebase. Check your connection and configuration.');
+        setAuthReady(true);
+      }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseConfigured || !loggedInId) return undefined;
+
+    let active = true;
+    let unsubscribe = () => {};
+    const seedTopics = loadTopics();
+
+    initializeSharedData(seedTopics, getInitialProgress(seedTopics))
+      .then(() => {
+        if (!active) return;
+        unsubscribe = subscribeToSharedData({
+          onTopics: setTopics,
+          onProgress: (accountId, completedTopicIds) => {
+            setProgressByAccount((current) => ({
+              ...current,
+              [accountId]: completedTopicIds,
+            }));
+          },
+          onError: (error) => {
+            console.error('Unable to receive live Study Duo updates.', error);
+            setStorageError(getSharedDataErrorMessage(error));
+          },
+        });
+      })
+      .catch((error) => {
+        console.error('Unable to initialize shared Study Duo data.', error);
+        setStorageError(getSharedDataErrorMessage(error));
+      });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [loggedInId]);
 
   const loggedInAccount = accounts.find((account) => account.id === loggedInId);
   const friendAccount = accounts.find((account) => account.id !== loggedInId);
@@ -582,103 +650,117 @@ function App() {
     return current ? current.id : null;
   }, [myCompleted, topics]);
 
-  function persist(key, value) {
-    const saved = saveStoredValue(key, value);
-    setStorageError(
-      saved
-        ? ''
-        : 'Your change could not be saved to this device. Check your browser storage settings and try again.'
-    );
-    return saved;
-  }
+  async function handleLogin(username, password) {
+    if (!firebaseConfigured) {
+      setLoginError('Firebase is not configured. Follow FIREBASE_SETUP.md before signing in.');
+      return;
+    }
 
-  function handleLogin(username, password) {
-    const account = accounts.find(
-      (candidate) =>
-        (candidate.username.toLowerCase() === username.toLowerCase() ||
-          candidate.name.toLowerCase() === username.toLowerCase()) &&
-        candidate.password === password
+    const account = accounts.find((candidate) =>
+      candidate.username.toLowerCase() === username.toLowerCase() ||
+      candidate.name.toLowerCase() === username.toLowerCase()
     );
     if (!account) {
       setLoginError('That username and password do not match an account.');
       return;
     }
-    setLoginError('');
-    persist(STORAGE_KEYS.session, account.id);
-    setLoggedInId(account.id);
-  }
 
-  function handleLogout() {
     try {
-      window.localStorage.removeItem(STORAGE_KEYS.session);
+      await signInWithEmailAndPassword(auth, account.authEmail, password);
+      setLoginError('');
     } catch (error) {
-      console.error('Unable to clear the Study Duo session.', error);
-      setStorageError('Unable to sign out. Check your browser storage settings.');
-      return;
+      console.error('Firebase sign-in failed.', error);
+      setLoginError(
+        error.code === 'auth/invalid-credential' ||
+        error.code === 'auth/user-not-found' ||
+        error.code === 'auth/wrong-password'
+          ? 'That username and password do not match an account.'
+          : 'Unable to sign in. Check your Firebase setup and try again.'
+      );
     }
-    setLoggedInId(null);
-    setLoginError('');
   }
 
-  function handleSaveTopic(name) {
-    const updatedTopics = dialogTopic
-      ? topics.map((topic) =>
-          topic.id === dialogTopic.id ? { ...topic, name } : topic
-        )
-      : [...topics, { id: makeTopicId(), name }];
+  async function handleLogout() {
+    try {
+      await signOut(auth);
+      setLoginError('');
+    } catch (error) {
+      console.error('Unable to sign out of Firebase.', error);
+      setStorageError('Unable to sign out. Check your connection and try again.');
+    }
+  }
 
-    if (persist(STORAGE_KEYS.topics, updatedTopics)) {
+  async function handleSaveTopic(name) {
+    const updatedTopic = dialogTopic
+      ? { ...dialogTopic, name }
+      : { id: makeTopicId(), name };
+
+    try {
+      const updatedTopics = await saveSharedTopic(updatedTopic);
       setTopics(updatedTopics);
       setDialogTopic(null);
       setIsAddingTopic(false);
+      setStorageError('');
+    } catch (error) {
+      console.error('Unable to save the shared topic.', error);
+      setStorageError('The topic could not be saved. Check your connection and try again.');
     }
   }
 
-  function handleDeleteTopic(topic) {
+  async function handleDeleteTopic(topic) {
     if (!window.confirm(`Delete "${topic.name}" from the shared study plan?`)) {
       return;
     }
-    const updatedTopics = topics.filter((item) => item.id !== topic.id);
-    const updatedProgress = { ...progressByAccount };
-    accounts.forEach((account) => {
-      updatedProgress[account.id] = (updatedProgress[account.id] || []).filter(
-        (topicId) => topicId !== topic.id
-      );
-    });
 
-    if (!persist(STORAGE_KEYS.topics, updatedTopics)) return;
-    const savedProgress = accounts.every((account) =>
-      saveStoredValue(STORAGE_KEYS.progress(account.id), updatedProgress[account.id])
-    );
-    if (!savedProgress) {
-      setStorageError('The topic was removed, but some progress data could not be updated on this device.');
-    } else {
+    try {
+      const result = await deleteSharedTopic(topic.id);
+      setTopics(result.topics);
+      setProgressByAccount(result.progress);
       setStorageError('');
+    } catch (error) {
+      console.error('Unable to delete the shared topic.', error);
+      setStorageError('The topic could not be deleted. Check your connection and try again.');
     }
-    setTopics(updatedTopics);
-    setProgressByAccount(updatedProgress);
   }
 
-  function handleToggleMyTopic(topicId) {
-    const nextCompleted = new Set(myCompleted);
-    if (nextCompleted.has(topicId)) nextCompleted.delete(topicId);
-    else nextCompleted.add(topicId);
-
-    const updatedIds = topics
-      .filter((topic) => nextCompleted.has(topic.id))
-      .map((topic) => topic.id);
-    const key = STORAGE_KEYS.progress(loggedInId);
-    if (!persist(key, updatedIds)) return;
-    setProgressByAccount((current) => ({ ...current, [loggedInId]: updatedIds }));
+  async function handleToggleMyTopic(topicId) {
+    try {
+      const updatedIds = await toggleTopicProgress(loggedInId, topicId);
+      setProgressByAccount((current) => ({
+        ...current,
+        [loggedInId]: updatedIds,
+      }));
+      setStorageError('');
+    } catch (error) {
+      console.error('Unable to update topic progress.', error);
+      setStorageError('Progress could not be updated. Check your connection and try again.');
+    }
   }
 
-  function handleResetProgress() {
+  async function handleResetProgress() {
     if (!window.confirm(`Reset all of ${loggedInAccount.name}'s completed topics?`)) {
       return;
     }
-    const key = STORAGE_KEYS.progress(loggedInId);
-    if (!persist(key, [])) return;
-    setProgressByAccount((current) => ({ ...current, [loggedInId]: [] }));
+
+    try {
+      const updatedIds = await resetTopicProgress(loggedInId);
+      setProgressByAccount((current) => ({
+        ...current,
+        [loggedInId]: updatedIds,
+      }));
+      setStorageError('');
+    } catch (error) {
+      console.error('Unable to reset topic progress.', error);
+      setStorageError('Progress could not be reset. Check your connection and try again.');
+    }
+  }
+
+  if (!authReady) {
+    return (
+      <main className="login-page">
+        <section className="login-card"><p>Connecting to Study Duo…</p></section>
+      </main>
+    );
   }
 
   if (!loggedInAccount || !friendAccount) {

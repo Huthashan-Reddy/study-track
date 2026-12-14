@@ -1,0 +1,24 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isStudyDuoUser() {
+      return request.auth != null
+        && request.auth.token.email in [
+          'user1@studyduo.app',
+          'user2@studyduo.app'
+        ];
+    }
+
+    match /studyDuo/shared/data/topics {
+      allow read, write: if isStudyDuoUser();
+    }
+
+    match /studyDuo/shared/progress/{accountId} {
+      allow read: if isStudyDuoUser();
+      allow write: if isStudyDuoUser()
+        && accountId in ['you', 'friend']
+        && request.resource.data.keys().hasOnly(['completedTopicIds'])
+        && request.resource.data.completedTopicIds is list;
+    }
+  }
+}

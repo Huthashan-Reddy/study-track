@@ -1,18 +1,16 @@
-// Change these demo accounts to your preferred names, usernames, and passwords.
-// Credentials are stored in frontend code and are not secure authentication.
 const accounts = [
   {
     id: 'you',
     name: 'SH',
-    username: 'user1',
-    password: 'JustMine',
+    username: 'SH',
+    authEmail: 'user1@studyduo.app',
     defaultCompleted: 4,
   },
   {
     id: 'friend',
     name: 'HS',
-    username: 'user2',
-    password: 'JustMine',
+    username: 'HS',
+    authEmail: 'user2@studyduo.app',
     defaultCompleted: 2,
   },
 ];
