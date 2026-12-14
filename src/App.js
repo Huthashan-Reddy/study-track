@@ -537,7 +537,6 @@ function Login({ onLogin, error }) {
             autoComplete="username"
             id="username"
             onChange={(event) => setUsername(event.target.value)}
-            placeholder="Enter SH or HS"
             required
             value={username}
           />
